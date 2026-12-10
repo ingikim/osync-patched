@@ -78,7 +78,8 @@ describe("SyncPushService self-heal for undecryptable pending mutations", () => 
     });
 
     const committed: CommitMutationPayload[] = [];
-    let nextCursor = 10;
+    // Contiguous with the store's pull cursor (0): no foreign commits.
+    let nextCursor = 0;
     const session = createPushSession(async (mutation) => {
       committed.push(mutation);
       nextCursor += 1;
