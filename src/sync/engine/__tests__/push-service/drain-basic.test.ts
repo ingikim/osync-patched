@@ -58,7 +58,9 @@ describe("SyncPushService drain: basic queue", () => {
     const committed: Array<CommitMutationPayload> = [];
     const uploaded: Array<{ blobId: string; bytes: Uint8Array }> = [];
     const progressUpdates: Array<{ completedEntries: number; totalEntries: number }> = [];
-    let nextCursor = 10;
+    // Server seqs continue from this device's pull cursor (0): no other
+    // device committed in between, so push may advance the cursor.
+    let nextCursor = 0;
     const session = createPushSession(async (mutation) => {
       committed.push(mutation);
       nextCursor += 1;
@@ -98,7 +100,7 @@ describe("SyncPushService drain: basic queue", () => {
     const result = await service.pushPendingMutations(session);
 
     expect(result).toEqual({
-      cursor: 12,
+      cursor: 2,
       mutationsPushed: 2,
       mutationsRequeued: 0,
       filesCreatedOrUpdated: 1,
@@ -140,7 +142,7 @@ describe("SyncPushService drain: basic queue", () => {
       hash: upsertHash,
     });
     expect(uploaded[0]?.blobId).toBe(upsertBlobId);
-    expect(await store.getCursor()).toBe(12);
+    expect(await store.getCursor()).toBe(2);
     expect(await store.listDirtyEntries()).toEqual([]);
     expect(await store.getEntryByPath("Folder/new.md")).toEqual({
       entryId: "entry-upsert",

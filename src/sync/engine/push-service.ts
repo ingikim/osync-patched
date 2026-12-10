@@ -158,6 +158,7 @@ export class SyncPushService {
           committed.results.map((result) => [result.mutationId, result]),
         );
 
+        const acceptedCursors: number[] = [];
         for (const { mutation, prepared } of committable) {
           const batchResult = resultsByMutationId.get(mutation.mutationId);
           if (!batchResult) {
@@ -192,11 +193,28 @@ export class SyncPushService {
           if (result.status === "conflict") {
             continue;
           }
-          cursor = Math.max(cursor, result.accepted.cursor);
+          acceptedCursors.push(result.accepted.cursor);
           filesCreatedOrUpdated += result.filesCreatedOrUpdated;
           filesDeleted += result.filesDeleted;
           mutationsPushed += 1;
         }
+        // accepted.cursor is the vault-global seq the server assigned to OUR
+        // commit. Seqs between the pull cursor and it may belong to other
+        // devices' commits this device has not pulled yet, so the cursor may
+        // only move through an unbroken run of our own commits. If there is a
+        // gap, leave the cursor where it is and pull: the pull re-lists the
+        // gap (our own echoes are skipped as already applied, see
+        // PullManifestPlanner). Advancing past the gap would skip those
+        // commits permanently, because the server does not notify the
+        // committing session (cursor_advanced is broadcast to other sessions).
+        const advanced = advanceCursorThroughOwnCommits(cursor, acceptedCursors);
+        if (advanced.gap) {
+          shouldPullAfterPush = true;
+          console.log(
+            `[osync] push: commits not contiguous with pull cursor ${cursor} (accepted ${formatCursorRange(acceptedCursors)}); keeping cursor at ${advanced.cursor} and pulling the gap`,
+          );
+        }
+        cursor = advanced.cursor;
         if (!stopAfterCurrentBatch) {
           await store.setCursor(cursor);
         }
@@ -262,3 +280,38 @@ export class SyncPushService {
   }
 }
 
+
+/**
+ * Advances the pull cursor only through seqs that are provably our own
+ * commits: starting at `cursor`, it moves to `cursor + 1`, `cursor + 2`, ...
+ * while each next seq is one of `acceptedCursors`. Any accepted seq beyond
+ * the first missing one means another device committed in between, which
+ * this device has not pulled; that is reported as a gap and the cursor stops
+ * before it. Seqs at or below `cursor` (e.g. an idempotent replay of a
+ * mutation the server had already committed) are ignored.
+ */
+export function advanceCursorThroughOwnCommits(
+  cursor: number,
+  acceptedCursors: readonly number[],
+): { cursor: number; gap: boolean } {
+  const ahead = Array.from(new Set(acceptedCursors))
+    .filter((value) => Number.isFinite(value) && value > cursor)
+    .sort((left, right) => left - right);
+  let next = cursor;
+  for (const value of ahead) {
+    if (value !== next + 1) {
+      return { cursor: next, gap: true };
+    }
+    next = value;
+  }
+  return { cursor: next, gap: false };
+}
+
+function formatCursorRange(values: readonly number[]): string {
+  if (values.length === 0) {
+    return "none";
+  }
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  return min === max ? `${min}` : `${min}..${max}`;
+}

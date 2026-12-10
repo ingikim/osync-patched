@@ -133,6 +133,22 @@ export class PullManifestPlanner {
         continue;
       }
 
+      if (
+        await this.isRemoteStateAlreadyApplied(store, item, reservedPaths)
+      ) {
+        // Echo of a state this device already holds — typically its own
+        // commit, re-listed because push no longer advances the pull cursor
+        // across other devices' commits. Applying it again would re-download
+        // and rewrite the file, and could misread a newer local edit (pending
+        // mutation based on this very revision) as a conflict, or, for a
+        // delete echo, remove whatever now lives at the old path. Keep the
+        // path reserved exactly as an applied plan would.
+        if (!state.deleted && state.entryType !== "folder") {
+          reservedPaths.set(toPathKey(metadata.path), state.entryId);
+        }
+        continue;
+      }
+
       const existing = await store.getEntryById(state.entryId);
       let finalPath: string | null = null;
       let hash: string | null = null;
@@ -297,6 +313,65 @@ export class PullManifestPlanner {
     return candidate.entryId < incumbent.entryId;
   }
 
+  /**
+   * True when the store already reflects exactly this remote state and the
+   * local side has nothing that applying it again could improve:
+   *  - the recorded remote state is the same revision/blob/deleted/path, and
+   *  - either a pending local mutation is already based on this revision, or
+   *    the local state matches it (same path+hash, or deleted).
+   * Rows whose local state was wiped (restore from server) or that never got a
+   * local state are NOT skipped, so a deliberate re-pull still rewrites disk.
+   */
+  private async isRemoteStateAlreadyApplied(
+    store: PullManifestStore,
+    item: PullEntryStateManifestItem,
+    reservedPaths: ReadonlyMap<string, string>,
+  ): Promise<boolean> {
+    const { state, metadata } = item;
+    const entryState = await store.getEntryStateById(state.entryId);
+    const remote = entryState?.remote ?? null;
+    if (
+      !entryState ||
+      !remote ||
+      remote.revision !== state.revision ||
+      remote.deleted !== state.deleted ||
+      (remote.blobId ?? null) !== (state.blobId ?? null) ||
+      remote.path !== metadata.path ||
+      (!state.deleted &&
+        state.entryType !== "folder" &&
+        remote.hash !== metadata.hash)
+    ) {
+      return false;
+    }
+
+    // Another entry in this manifest already claimed the path: let the normal
+    // planning path resolve the collision as it always has.
+    if (!state.deleted) {
+      const reservedBy = reservedPaths.get(toPathKey(metadata.path));
+      if (reservedBy && reservedBy !== state.entryId) {
+        return false;
+      }
+    }
+
+    const dirty = entryState.dirty;
+    if (dirty) {
+      return dirty.baseRevision === state.revision;
+    }
+
+    const local = entryState.local;
+    if (!local) {
+      return false;
+    }
+    if (state.deleted) {
+      return local.deleted;
+    }
+    return (
+      !local.deleted &&
+      local.path === remote.path &&
+      (state.entryType === "folder" || local.hash === remote.hash)
+    );
+  }
+
   private async findAdoptableLocalPathOwner(
     store: PullManifestStore,
     state: RemoteEntryState,
@@ -379,5 +454,5 @@ export class PullManifestPlanner {
 }
 
 export interface PullManifestStore
-  extends Pick<SyncEntryStore, "getEntryById" | "getEntryByPath">,
+  extends Pick<SyncEntryStore, "getEntryById" | "getEntryByPath" | "getEntryStateById">,
     Pick<SyncMutationStore, "getDirtyEntryMutation" | "replaceDirtyEntry"> {}
